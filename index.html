@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sixes and wickets</title>
+<meta name="claude:search" content="An animated cricket story told in three balls at a floodlit ground at dusk. A bowler runs in to a batter each time the visitor taps: the first ball is hit for six and turns the screen white, the second knocks over the stumps, the third is a no ball that hangs in the air. A message follows each one, then the camera rises to show a red heart-shaped stadium and a closing apology, and finally zooms into the heart, where a love message is written on the grass. Also known as an animated cricket card or interactive message.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Saira+Condensed:wght@500;700&display=swap">
+<style>
+:root{color-scheme:light}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:#16324a;color:#14202b;font:500 18px/1.5 'Saira Condensed','Arial Narrow',sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+/* One full-screen button drives the story, so mouse, touch and keyboard all work */
+#go{position:fixed;inset:0;width:100%;height:100%;padding:0;border:0;background:none;color:#3b2408;font:inherit;cursor:pointer;outline:0;-webkit-tap-highlight-color:transparent}
+#go[hidden]{display:none}
+#hint{position:absolute;left:0;right:0;bottom:6%;font-weight:700;font-size:21px;line-height:1.2;transition:opacity .3s}
+#go:focus-visible #hint{text-decoration:underline;text-underline-offset:6px}
+#msg{position:fixed;inset:0;display:grid;place-content:center;margin:0;padding:24px max(24px,8vw) 12vh;text-align:center;text-wrap:balance;font-weight:700;font-size:clamp(36px,6.4vw,64px);line-height:1.1;pointer-events:none;opacity:0}
+#msg span{display:block;max-width:15em}
+#msg.on{opacity:1;transition:opacity .8s}
+.dark,#go.dark{color:#fff}
+#end{position:fixed;left:0;right:0;bottom:0;display:grid;justify-items:center;gap:12px;padding:0 max(20px,6vw) max(13vh,72px);pointer-events:none;color:#fff;text-align:center;opacity:0;visibility:hidden}
+#end.on{opacity:1;visibility:visible;transition:opacity 1.4s}
+#end p{margin:0;max-width:34em;font-size:clamp(21px,3.1vw,31px);line-height:1.28;text-wrap:balance}
+#again{position:fixed;right:12px;bottom:max(1.5vh,8px);min-height:44px;padding:8px 18px;border:0;background:none;color:#ffd9d2;font:700 17px/1 'Saira Condensed','Arial Narrow',sans-serif;cursor:pointer}
+#again[hidden]{display:none}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+#again:focus-visible{outline:2px solid #fff}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="c" aria-hidden="true"></canvas>
+<button id="go"><span id="hint">Tap to bowl</span></button>
+<p id="msg" aria-live="polite"><span></span></p>
+<section id="end">
+  <p>I want to use this no ball to the best and save everything and fix everything. I am sorry for all the lost wickets, but I'm sure I'll make it all worth it!</p>
+</section>
+<p id="loveText" class="sr" aria-live="polite"></p>
+<button id="again" hidden>Watch again</button>
+
+<script>
+{
+// ---------- The words after each ball ----------
+const STORY = [
+  { text: 'Sometimes we hit sixes after sixes', hint: 'Tap for the next ball', dark: false },
+  { text: 'Sometimes we lose a wicket just as easy as the sixes', hint: 'Tap for the next ball', dark: true },
+  { text: 'But sometimes we also do get a no ball for us to make or break it', hint: 'Tap to carry on', dark: true }
+];
+// Written on the grass inside the heart, one line after another
+const LOVE = ['I love you babyma,', 'more and more', 'and more'];
+// ---------- Timing, in seconds ----------
+const BOWL = 0.85;    // release until bat meets ball
+const FLY  = 0.80;    // the six: bat until the screen is white
+const TAP  = 1.15;    // between taps of the bat
+const WAIT = 0.9;     // pause before the bowler runs in for balls two and three
+const RISE = 6.5;     // the camera's climb above the stadium
+const ZOOM = 4;       // the last move, down into the heart
+const BALL = 0.036;   // ball radius in metres
+
+const $ = id => document.getElementById(id);
+const go = $('go'), hint = $('hint'), msg = $('msg'), end = $('end'), cv = $('c'), g = cv.getContext('2d');
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const mix = (a, b, t) => a + (b - a) * t;
+const smooth = t => (t = clamp(t), t * t * (3 - 2 * t));
+const blend = (a, b, t) => `rgb(${a.map((v, i) => Math.round(mix(v, b[i], t)))})`;
+
+// ---------- Camera: turns a 3D point in metres into a screen pixel ----------
+// x = sideways, y = height off the ground, z = distance ahead of the bowler's end
+let W, H, F, HZ, bg;
+const EYE = { y: 1.6, z: -6, tilt: 0 };   // standing behind the bowler
+let cam = EYE;   // tilt 0 looks at the horizon, larger looks down
+const view = (x, y, z) => {
+  const c = Math.cos(cam.tilt), s = Math.sin(cam.tilt), Y = y - cam.y, Z = z - cam.z;
+  return [x, Y * c + Z * s, Z * c - Y * s];
+};
+const flat = v => [W / 2 + v[0] * F / v[2], (cam.cy ?? HZ) - v[1] * F / v[2]];
+const P = (x, y, z) => flat(view(x, y, z));
+const S = (x, y, z) => F / view(x, y, z)[2];          // pixels per metre at that point
+// Same, for shapes that may reach behind the camera: cut them at the lens first
+function P3(pts) {
+  const v = pts.map(p => view(...p)), out = [], N = .5;
+  v.forEach((a, i) => {
+    const b = v[(i + 1) % v.length];
+    if (a[2] > N) out.push(a);
+    if ((a[2] > N) !== (b[2] > N)) { const t = (N - a[2]) / (b[2] - a[2]); out.push(a.map((k, j) => mix(k, b[j], t))); }
+  });
+  return out.map(flat);
+}
+const BAT_Z = 5, HIT = { x: -.17, y: .34, z: 4.86 }, BOUNCE_Z = 3.2, LINE = .42;   // LINE = the bowler's crease
+
+function poly(c, pts, fill) {
+  c.beginPath(); pts.forEach(p => c.lineTo(p[0], p[1])); c.closePath();
+  c.fillStyle = fill; c.fill();
+}
+
+// ---------- The ground never changes, so it is painted once per resize ----------
+function resize() {
+  cam = EYE;
+  const d = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; F = H * 2.4; HZ = H * .3;
+  cv.width = W * d; cv.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
+  bg = document.createElement('canvas'); bg.width = cv.width; bg.height = cv.height;
+  const c = bg.getContext('2d'); c.scale(d, d);
+  let seed = 7; const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+  const grad = (y0, y1, ...s) => { const q = c.createLinearGradient(0, y0, 0, y1); s.forEach((k, i) => q.addColorStop(i / (s.length - 1), k)); return q; };
+
+  // Dusk sky
+  c.fillStyle = grad(0, HZ, '#16324a', '#3f6274', '#e58a5e'); c.fillRect(0, 0, W, HZ + 2);
+
+  // Curved stand with a crowd
+  const top = x => HZ - H * (.075 + .07 * ((x - W / 2) / Math.max(W, H) * 2) ** 2);
+  c.beginPath(); c.moveTo(0, HZ + 2);
+  for (let x = 0; x <= W + 8; x += 8) c.lineTo(x, top(x));
+  c.lineTo(W, HZ + 2); c.fillStyle = grad(HZ - H * .14, HZ, '#24384a', '#152532'); c.fill();
+  const seat = Math.max(4, H * .0085), cols = ['#e9c9a6', '#d8615a', '#f2eee4', '#5b8fb0', '#e3a54a', '#38536a', '#38536a'];
+  for (let x = 0; x < W; x += seat) for (let y = top(x) + seat * 1.6; y < HZ - H * .02; y += seat) {
+    c.fillStyle = cols[rnd() * cols.length | 0]; c.globalAlpha = .35 + rnd() * .5;
+    c.beginPath(); c.arc(x + rnd() * 2, y + rnd() * 2, seat * .27, 0, 7); c.fill();
+  }
+  c.globalAlpha = 1;
+  c.fillStyle = '#f2eee4'; c.fillRect(0, HZ - H * .013, W, H * .015);   // boundary boards
+
+  // Floodlights
+  for (const x of [W * .12, W * .88]) {
+    const y = H * .075, s = H * .05;
+    c.fillStyle = '#0f1f2c'; c.fillRect(x - H * .004, y, H * .008, top(x) - y + 4);
+    const q = c.createRadialGradient(x, y, 0, x, y, H * .26);
+    q.addColorStop(0, 'rgba(255,246,220,.75)'); q.addColorStop(.25, 'rgba(255,240,205,.22)'); q.addColorStop(1, 'rgba(255,240,205,0)');
+    c.fillStyle = q; c.fillRect(x - H * .3, y - H * .3, H * .6, H * .6);
+    c.fillStyle = '#0f1f2c'; c.fillRect(x - s, y - s * .5, s * 2, s);
+    c.fillStyle = '#fffdf2';
+    for (let i = 0; i < 5; i++) for (let j = 0; j < 2; j++) { c.beginPath(); c.arc(x + (i - 2) * s * .38, y + (j - .5) * s * .42, s * .14, 0, 7); c.fill(); }
+  }
+
+  // Outfield, mown in stripes that shrink with distance
+  c.fillStyle = grad(HZ, H, '#4d8a4a', '#2c6a3b'); c.fillRect(0, HZ, W, H - HZ);
+  c.fillStyle = 'rgba(255,255,210,.07)';
+  for (let z = EYE.z + 1; z < 90; z += 4) { const a = P(0, 0, z + 2)[1], b = P(0, 0, z)[1]; c.fillRect(0, a, W, b - a); }
+
+  // Pitch, wear marks and creases
+  const strip = [P(-1.5, 0, EYE.z + 4), P(-1.5, 0, 24), P(1.5, 0, 24), P(1.5, 0, EYE.z + 4)];
+  poly(c, strip, grad(HZ, H, '#b99a63', '#d9bd84', '#c9a76b'));
+  c.save(); c.clip();
+  for (let i = 0; i < 900; i++) {
+    const z = EYE.z + 5 + rnd() ** 2 * 17, [x, y] = P((rnd() - .5) * 3, 0, z), s = S(0, 0, z) * .012 * (.4 + rnd());
+    c.fillStyle = rnd() < .5 ? 'rgba(112,78,38,.16)' : 'rgba(255,240,200,.2)';
+    c.beginPath(); c.ellipse(x, y, s * 1.8, s * .35, 0, 0, 7); c.fill();
+  }
+  c.restore();
+  const line = (x1, z1, x2, z2, w = .025) => poly(c, x1 === x2
+    ? [P(x1 - w, 0, z1), P(x1 - w, 0, z2), P(x1 + w, 0, z2), P(x1 + w, 0, z1)]
+    : [P(x1, 0, z1 - w), P(x1, 0, z1 + w), P(x2, 0, z1 + w), P(x2, 0, z1 - w)], '#fffaf0');
+  line(-1.45, LINE, 1.45, LINE, .035); line(-1.45, 4.75, 1.45, 4.75, .03); line(-1.32, 6, 1.32, 6);
+  line(-1.32, 4.75, -1.32, 6.6); line(1.32, 4.75, 1.32, 6.6);
+
+}
+
+// ---------- Stumps. q = seconds since they were hit, or -1 ----------
+function drawStumps(q) {
+  const w = S(0, 0, 6) * .019, k = q < 0 ? 0 : 1 - Math.exp(-q * 5);
+  [[-.1, -.3, .25], [.1, .42, .35], [0, .12, 1.25]].forEach(([x, side, back]) => {
+    const a = P(x, 0, 6), b = P(x + .71 * Math.sin(side * k), .71 * Math.cos(side * k) * Math.cos(back * k), 6 + .71 * Math.sin(back * k));
+    g.strokeStyle = 'rgba(60,35,10,.22)'; g.lineWidth = w * .7; g.beginPath(); g.moveTo(...a); g.lineTo(a[0] + w * 9, a[1] + w * 1.2); g.stroke();
+    const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1, n = [-dy / l * w, dx / l * w];
+    const s = g.createLinearGradient(a[0] + n[0], a[1] + n[1], a[0] - n[0], a[1] - n[1]);
+    const lit = n[0] < 0 ? ['#ffe3a8', '#9a672c'] : ['#9a672c', '#ffe3a8'];
+    s.addColorStop(0, lit[0]); s.addColorStop(.5, '#e9bb6c'); s.addColorStop(1, lit[1]);
+    g.strokeStyle = s; g.lineCap = 'round'; g.lineWidth = w * 2; g.beginPath(); g.moveTo(...a); g.lineTo(...b); g.stroke(); g.lineCap = 'butt';
+  });
+  for (const d of [-1, 1]) {                         // bails
+    const t = Math.max(0, q), y = Math.max(.02, .725 + 2.3 * t - 3.4 * t * t), air = y > .03 ? t : .95;
+    const [x, sy] = P(d * .05 + d * .75 * air, y, 6 - air * .5), m = S(0, 0, 6) * .042;
+    g.save(); g.translate(x, sy); g.rotate(d * air * 13); g.fillStyle = '#c8322b';
+    g.beginPath(); g.roundRect(-m, -m * .22, m * 2, m * .44, m * .2); g.fill(); g.restore();
+  }
+}
+
+// ---------- Umpire at square leg. arm 0 = down, 1 = no-ball signal ----------
+function drawUmpire(arm) {
+  const z = 14, X = Math.min(4, .36 * W * (z - EYE.z) / F), s = S(X, 1, z), [x, y] = P(X, 0, z);
+  g.save(); g.translate(x, y); g.scale(s, s); g.lineCap = 'round';
+  const limb = (c, w, ...p) => { g.strokeStyle = c; g.lineWidth = w; g.beginPath(); g.moveTo(p[0], p[1]); for (let i = 2; i < p.length; i += 2) g.lineTo(p[i], p[i + 1]); g.stroke(); };
+  g.fillStyle = 'rgba(10,30,15,.35)'; g.beginPath(); g.ellipse(.15, 0, .5, .07, 0, 0, 7); g.fill();
+  limb('#14202b', .17, -.1, -.08, -.09, -.8); limb('#14202b', .17, .1, -.08, .09, -.8);
+  limb('#d9d3c4', .13, .22, -1.36, .28, -.86); limb('#b98058', .1, .28, -.83, .28, -.8);
+  g.fillStyle = '#f6f1e4'; g.beginPath(); g.roundRect(-.25, -1.46, .5, .8, .1); g.fill();
+  g.fillStyle = '#d9d3c4'; g.fillRect(.08, -1.42, .17, .74);
+  const a = mix(.1, Math.PI / 2, arm), ex = -.22 - Math.sin(a) * .56, ey = -1.36 + Math.cos(a) * .56;
+  limb('#fffaf0', .13, -.22, -1.36, ex, ey); limb('#b98058', .1, ex - Math.sin(a) * .07, ey + Math.cos(a) * .07, ex - Math.sin(a) * .13, ey + Math.cos(a) * .13);
+  g.fillStyle = '#b98058'; g.beginPath(); g.arc(0, -1.6, .12, 0, 7); g.fill();
+  g.fillStyle = '#fffaf0'; g.beginPath(); g.ellipse(0, -1.67, .23, .045, 0, 0, 7); g.fill();
+  g.beginPath(); g.roundRect(-.12, -1.8, .24, .13, [.06, .06, 0, 0]); g.fill();
+  g.restore();
+}
+
+// ---------- Big screen above the stand ----------
+function drawBoard(word, t) {
+  const w = Math.min(H * .34, W * .36), h = w * .32, x = W * .6 - w / 2, y = H * .135 - h / 2;
+  g.fillStyle = '#0f1f2c'; g.fillRect(x + w * .15, y + h, w * .03, H * .1); g.fillRect(x + w * .82, y + h, w * .03, H * .1);
+  g.beginPath(); g.roundRect(x, y, w, h, h * .1); g.fill();
+  g.fillStyle = word ? '#c8322b' : '#1d3344'; g.fillRect(x + h * .08, y + h * .08, w - h * .16, h * .84);
+  if (word && (still || t > .45 || t * 5 % 1 < .7)) {
+    g.fillStyle = '#fff'; g.font = `700 ${h * .74}px "Saira Condensed","Arial Narrow",sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(word, x + w / 2, y + h * .54, w * .86);
+  }
+}
+
+// ---------- Bat: flat outlines given thickness, rotated in 3D ----------
+// Local origin is the top of the handle; the toe is 0.96 m below it.
+const blade = [[-.02,-.29],[-.034,-.32],[-.054,-.36],[-.054,-.9],[-.046,-.94],[-.025,-.96],[.025,-.96],[.046,-.94],[.054,-.9],[.054,-.36],[.034,-.32],[.02,-.29]];
+const box = (w, a, b) => [[-w, a], [-w, b], [w, b], [w, a]];
+const inset = (w, a, b) => box(w, a, b);
+
+function onBat({ lift, pitch, roll, fwd }, x, y, z) {    // point on the bat -> metres in the world
+  const cp = Math.cos(pitch), sp = Math.sin(pitch), cr = Math.cos(roll), sr = Math.sin(roll);
+  const X = x * cr - y * sr, Y = x * sr + y * cr;
+  return [X - .10, .965 + lift + Y * cp - z * sp, BAT_Z - fwd + Y * sp + z * cp];
+}
+function drawBat({ lift, pitch, roll, fwd }) {
+  const sp = Math.sin(pitch), sr = Math.sin(roll), pose = { lift, pitch, roll, fwd };
+  const to = (x, y, z) => P(...onBat(pose, x, y, z));   // local point -> screen
+  // Shadow on the ground
+  const toe = P(-.10 + .96 * sr * .8, 0, BAT_Z - fwd - .96 * sp), s = S(0, .5, BAT_Z), a = clamp(.4 - lift * .5, .1, .4);
+  g.fillStyle = `rgba(60,35,10,${a})`; g.beginPath(); g.ellipse(toe[0] + s * .05, toe[1], s * (.12 + lift * .1), s * .022, 0, 0, 7); g.fill();
+
+  const area = q => q.reduce((t, p, i) => { const n = q[(i + 1) % q.length]; return t + p[0] * n[1] - n[0] * p[1]; }, 0);
+  const slab = (o, z0, z1, face, back, side) => {
+    const f = o.map(p => to(p[0], p[1], z0)), b = o.map(p => to(p[0], p[1], z1)), front = area(f) < 0;
+    poly(g, front ? b : f, front ? back : face);
+    f.forEach((p, i) => { const j = (i + 1) % f.length; poly(g, [p, f[j], b[j], b[i]], side); });
+    poly(g, front ? f : b, front ? face : back);
+    return front;
+  };
+  const wood = () => {
+    const l = to(-.054, -.6, 0), r = to(.054, -.6, 0), q = g.createLinearGradient(l[0], l[1], r[0] + .01, r[1]);
+    q.addColorStop(0, '#fbe3b2'); q.addColorStop(.55, '#f0cd8f'); q.addColorStop(1, '#d9ab66'); return q;
+  };
+  const parts = [
+    () => {
+      if (slab(blade, 0, .045, wood(), '#c99a58', '#a87538')) {
+        g.strokeStyle = 'rgba(150,98,40,.35)'; g.lineWidth = Math.max(.6, S(0, .5, BAT_Z) * .0016);
+        for (const x of [-.036, -.021, -.007, .008, .022, .037]) { g.beginPath(); g.moveTo(...to(x, -.38, 0)); g.lineTo(...to(x * 1.05, -.94, 0)); g.stroke(); }
+        poly(g, inset(.054, -.42, -.54).map(p => to(p[0], p[1], 0)), '#c8322b');
+        poly(g, inset(.054, -.55, -.565).map(p => to(p[0], p[1], 0)), '#16324a');
+      }
+    },
+    () => {
+      slab(box(.017, 0, -.32), .006, .036, '#c8322b', '#8d1f1b', '#8d1f1b');
+      g.strokeStyle = 'rgba(80,10,10,.45)'; g.lineWidth = S(0, .5, BAT_Z) * .004;
+      for (let y = -.02; y > -.28; y -= .022) { g.beginPath(); g.moveTo(...to(-.017, y, .006)); g.lineTo(...to(.017, y - .008, .006)); g.stroke(); }
+    }
+  ];
+  (sp > 0 ? parts.reverse() : parts).forEach(f => f());   // farther part first
+}
+
+// ---------- Ball ----------
+function drawBall(x, y, r, spin, flat) {           // flat 0 = shaded, 1 = pure white
+  g.save(); g.translate(x, y);
+  const q = g.createRadialGradient(-r * .35, -r * .4, r * .1, 0, 0, r), k = mix(150, 255, flat), m = mix(232, 255, flat);
+  q.addColorStop(0, '#fff'); q.addColorStop(.6, `rgb(${m},${m},${m})`); q.addColorStop(1, `rgb(${k},${k},${mix(165, 255, flat)})`);
+  g.beginPath(); g.arc(0, 0, r, 0, 7); g.fillStyle = q; g.fill();
+  if (flat < 1) {
+    g.clip(); g.rotate(spin); g.globalAlpha = 1 - flat; g.strokeStyle = '#7d8a8f';
+    g.lineWidth = r * .035; g.beginPath(); g.ellipse(0, 0, r * .16, r, 0, 0, 7); g.stroke();
+    g.setLineDash([r * .07, r * .06]); g.lineWidth = r * .09;
+    for (const w of [.3, -.02]) { g.beginPath(); g.ellipse(0, 0, Math.abs(w) * r, r, 0, 0, 7); g.stroke(); }
+  }
+  g.restore();
+}
+
+// ---------- People: joints in metres, joined by thick rounded lines ----------
+const mix3 = (a, b, t) => a.map((v, i) => mix(v, b[i], t));
+function limb(col, w, ...pts) {
+  g.strokeStyle = col; g.lineCap = g.lineJoin = 'round'; g.lineWidth = w * S(...pts[0]);
+  g.beginPath(); pts.forEach(p => g.lineTo(...P(...p))); g.stroke(); g.lineCap = 'butt'; g.lineJoin = 'miter';
+}
+// Finds the elbow or knee between two joints. (px, py, pz) is the way it bends.
+function bend(a, b, len, px, py, pz) {
+  const d = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]), k = Math.sqrt(Math.max(0, len * len - d * d / 4));
+  return [(a[0] + b[0]) / 2 + px * k, (a[1] + b[1]) / 2 + py * k, (a[2] + b[2]) / 2 + pz * k];
+}
+function dot(col, p, r, sx = 1, sy = 1, dx = 0, dy = 0) {
+  const k = S(...p), [x, y] = P(...p); g.fillStyle = col; g.beginPath(); g.ellipse(x + dx * k, y + dy * k, r * sx * k, r * sy * k, 0, 0, 7); g.fill();
+}
+const shade = (x, z, w) => { const k = S(x, 0, z), [a, b] = P(x, 0, z); g.fillStyle = 'rgba(60,35,10,.3)'; g.beginPath(); g.ellipse(a + k * .12, b, k * w, k * w * .16, 0, 0, 7); g.fill(); };
+
+// ---------- Batter: a right-hander, side-on, hands always on the bat ----------
+function drawBatter(pose, step) {          // step 0 = waiting, 1 = stride into the shot
+  const blue = '#2563a8', deep = '#1a4678', skin = '#a86f48', up = Math.max(0, pose.pitch) * .03;
+  const hip = [.37 - step * .04, .87 + up, 5 - step * .12], neck = [.27 - step * .05, 1.38 + up, 4.95 - step * .2];
+  const back = [.36, .05, 5.2], front = [.27 - step * .05, .05, 4.72 - step * .4];
+  shade(.3, 4.9, .42);
+  const leg = (foot, far) => {
+    const knee = bend(hip, foot, .46, -.75, 0, -.5);
+    limb(far ? deep : blue, .19, hip, knee);
+    limb('#f4f1e8', .1, foot, [foot[0] - .11, .045, foot[2] - .06]);                       // shoe
+    limb(far ? '#cfcabb' : '#fffdf6', .18, mix3(knee, foot, -.12), mix3(knee, foot, .86));  // pad
+    for (const o of [-.045, .02]) limb('rgba(120,115,100,.45)', .01, mix3(knee, foot, .1).map((v, i) => i ? v : v + o), mix3(knee, foot, .84).map((v, i) => i ? v : v + o));
+  };
+  const behind = Math.sin(pose.pitch) < -.5 || pose.pitch < -1.6;
+  leg(back, true);
+  if (behind) drawBat(pose);
+  leg(front, false);
+  limb(deep, .27, hip, mix3(hip, neck, .85)); limb(blue, .25, mix3(hip, neck, .1).map((v, i) => i ? v : v - .03), mix3(hip, neck, .86).map((v, i) => i ? v : v - .02));
+  limb('#f2b134', .035, [hip[0] - .13, hip[1] + .1, hip[2] - .05], [neck[0] - .08, neck[1] - .1, neck[2] - .05]);
+  if (!behind) drawBat(pose);
+  // Head, turned to face the bowler
+  const head = [neck[0] - .07, neck[1] + .24, neck[2] - .06];
+  limb(skin, .1, neck, head);
+  dot(skin, head, .1, .95, 1.1, -.015, .035);
+  dot('#fff', head, .017, 1, .8, -.05, .02); dot('#fff', head, .017, 1, .8, .012, .02); dot('#1b1210', head, .009, 1, 1, -.05, .021); dot('#1b1210', head, .009, 1, 1, .012, .021);
+  { const k = S(...head), [x, y] = P(...head);
+    g.fillStyle = deep; g.beginPath(); g.arc(x, y - k * .015, k * .135, Math.PI, 0); g.lineTo(x + k * .135, y + k * .09); g.lineTo(x + k * .075, y + k * .09); g.lineTo(x + k * .07, y); g.closePath(); g.fill();
+    g.fillStyle = '#12325a'; g.beginPath(); g.roundRect(x - k * .17, y - k * .035, k * .26, k * .035, k * .015); g.fill();
+    g.strokeStyle = '#d8dde0'; g.lineWidth = k * .011;
+    for (const o of [.05, .08, .11]) { g.beginPath(); g.moveTo(x - k * .11, y + k * o); g.quadraticCurveTo(x - k * .02, y + k * (o + .025), x + k * .08, y + k * o); g.stroke(); } }
+  // Arms last, so the gloves wrap round the handle
+  const top = onBat(pose, 0, -.06, .02), low = onBat(pose, 0, -.19, .02);
+  for (const [sh, hand, c] of [[[neck[0] + .07, neck[1] - .03, neck[2] + .12], low, deep], [[neck[0] - .07, neck[1] - .03, neck[2] - .12], top, blue]]) {
+    const elbow = bend(sh, hand, .33, .35, -.75, -.4);
+    limb(skin, .085, elbow, hand); limb(c, .125, sh, mix3(sh, elbow, .85));
+    limb('#fffdf6', .1, mix3(elbow, hand, .82), hand); dot('#fffdf6', hand, .062); dot('rgba(120,115,100,.5)', hand, .062, .9, .12);
+  }
+}
+
+// ---------- Bowler: seen from behind, right arm over ----------
+let BX = -.6, REL = { x: 0, y: 2, z: 0 };
+const joints = ['hip', 'shL', 'shR', 'head', 'handL', 'handR', 'footL', 'footR'];
+const between = (a, b, t) => t <= 0 ? a : t >= 1 ? b : Object.fromEntries(joints.map(j => [j, mix3(a[j], b[j], t)]));
+// t = time in the current phase, s = seconds since release (minus before it), run = length of the run-up
+function bowlerPose(t, s, run, bowling, joy, over) {
+  const go = bowling ? smooth((s + run) / .3) : 0, past = s > 0 && bowling ? 1 - Math.exp(-s * 2.2) : 0;
+  const z = bowling ? (s < 0 ? mix(.02, -1.5, clamp(-s / run) ** 1.2) : .02 + .75 * past) : -1.5, x = BX - .22 * past;
+  const breath = Math.sin(t * 2.2) * .008;
+  const stand = { hip: [x, .92, z], shL: [x - .19, 1.45 + breath, z], shR: [x + .19, 1.45 + breath, z], head: [x, 1.7 + breath, z + .03],
+    handL: [x - .3, .9, z + .05], handR: [x + .32, .93, z + .06], footL: [x - .13, .05, z], footR: [x + .13, .05, z] };
+  if (!bowling) return stand;
+  // Running: arms and legs swing in opposite time
+  const a = s * 12, sn = Math.sin(a), cs = Math.cos(a), bob = Math.abs(cs) * .05;
+  const jog = { hip: [x, .9 + bob, z], shL: [x - .19, 1.42 + bob, z + .12], shR: [x + .19, 1.42 + bob, z + .12], head: [x, 1.67 + bob, z + .17],
+    handL: [x - .3, 1.1 - sn * .14, z + .1 - sn * .28], handR: [x + .3, 1.1 + sn * .14, z + .1 + sn * .28],
+    footL: [x - .1, .05 + Math.max(0, cs) * .34, z + sn * .34], footR: [x + .1, .05 + Math.max(0, -cs) * .34, z - sn * .34] };
+  // Delivery: the arm wheels from behind the hip, over the top, and down across the body
+  const u = clamp((s + .4) / .4), k = smooth(s / .35), jump = Math.sin(clamp((s + .4) / .3) * Math.PI) * .14;
+  const th = mix(.2, Math.PI + .08, u ** 1.3) + 2.2 * (1 - (1 - clamp(s / .4)) ** 2), shR = [x + .19 - .1 * k, mix(1.5, 1.12, k) + jump, z + .05 + .42 * k];
+  const plant = over ? .8 : .2;                     // front foot: over the line for a no ball
+  const act = { hip: [x, .9 + jump, z], shL: [x - .2 + .06 * k, mix(1.4, 1.2, k) + jump, z + .1 + .3 * k], shR, head: [x - .07, mix(1.68, 1.42, k) + jump, z + .1 + .42 * k],
+    handR: [shR[0] + .04 - .42 * k, shR[1] - .6 * Math.cos(th), shR[2] - .6 * Math.sin(th)],
+    handL: mix3([x - .2, 1.95 + jump, z + .4], [x - .36, 1.02, z - .12], smooth((s + .26) / .26)),
+    footL: [x - .06, .05 + .38 * (1 - smooth((s + .36) / .28)), mix(z, plant, smooth((s + .36) / .26))],
+    footR: [x + .12, .05 + .42 * Math.sin(clamp((s + .02) / .5) * Math.PI) + jump * .6, mix(z - .4, z + .3, smooth(s / .5))] };
+  if (joy) { stand.handL = [x - .42, 2.02, z]; stand.handR = [x + .42, 2.02, z]; for (const j of joints) stand[j][1] += Math.abs(Math.sin(joy * 7)) * .13; }
+  if (over) stand.footL = [x - .06, .05, Math.max(plant, z)];
+  return between(between(between(stand, jog, go), act, smooth((s + .44) / .14)), stand, smooth((s - (joy ? .5 : .4)) / .55));
+}
+function drawBowler(p) {
+  const gold = '#f2b134', dark = '#cf8a1e', skin = '#8a5636', { hip, shL, shR, head } = p;
+  shade(hip[0], hip[2], .36);
+  for (const [f, d] of [[p.footL, -1], [p.footR, 1]]) {
+    const h = [hip[0] + d * .09, hip[1], hip[2]], knee = bend(h, f, .455, d * .12, .1, .95), c = d < 0 ? gold : dark;
+    limb('#fffdf6', .1, f, [f[0] + d * .02, f[1] - .01, f[2] + .14]); limb(c, .15, knee, mix3(knee, f, .92)); limb(c, .185, h, knee);
+  }
+  const skull = () => {
+    limb(skin, .11, mix3(mix3(shL, shR, .5), head, .3), head); dot(skin, head, .035, 1, 1.3, -.112, .02); dot(skin, head, .035, 1, 1.3, .112, .02);
+    dot('#1d1512', head, .118, 1, 1.12); dot(skin, head, .06, 1.15, .5, 0, .12);
+  };
+  const arm = (sh, hand, d, c) => { const e = bend(sh, hand, .31, d * .7, -.6, -.3); limb(skin, .085, e, hand); limb(c, .13, sh, mix3(sh, e, .8)); dot(skin, hand, .05); };
+  const bent = shL[2] - hip[2] > .28;
+  if (bent) skull();
+  arm(shL, p.handL, -1, gold);
+  { const k = S(...hip), c = [P(shL[0] + .03, shL[1], shL[2]), P(shR[0] - .03, shR[1], shR[2]), P(hip[0] + .1, hip[1] + .02, hip[2]), P(hip[0] - .1, hip[1] + .02, hip[2])];
+    g.lineJoin = 'round'; g.lineWidth = k * .12; g.strokeStyle = gold; g.beginPath(); c.forEach(q => g.lineTo(...q)); g.closePath(); g.stroke(); poly(g, c, gold); g.lineJoin = 'miter'; }
+  limb(dark, .07, [shR[0] + .01, shR[1] - .12, shR[2]], [hip[0] + .12, hip[1] + .06, hip[2]]);
+  limb('#1a4678', .05, [hip[0] - .13, hip[1] + .02, hip[2] - .02], [hip[0] + .13, hip[1] + .02, hip[2] - .02]);
+  arm(shR, p.handR, 1, dark);
+  if (!bent) skull();
+}
+
+// ---------- The heart-shaped stadium, seen as the camera climbs ----------
+const SEG = 120, heart = [], fans = [], city = [];
+const curve = a => [96 * Math.sin(a) ** 3, 6 * (13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a))];
+const ring = (p, k, y) => [p[0] * k, y, 11 + p[1] * k];   // k 1 = inside edge, 1.24 = back row
+for (let i = 0; i < SEG; i++) heart.push(curve(i / SEG * Math.PI * 2));
+for (let i = 0; i < 3600; i++) fans.push([curve(Math.random() * Math.PI * 2), (Math.random() * 11 | 0) / 11 * .9 + .06, Math.random()]);
+for (let i = 0; i < 420; i++) { const a = Math.random() * 7, r = 190 + Math.random() ** 2 * 900; city.push([Math.cos(a) * r, Math.sin(a) * r, Math.random()]); }
+const glow = document.createElement('canvas'); glow.width = glow.height = 128;
+{ const c = glow.getContext('2d'), q = c.createRadialGradient(64, 64, 0, 64, 64, 64); q.addColorStop(0, 'rgba(255,248,225,1)'); q.addColorStop(.12, 'rgba(255,244,215,.6)'); q.addColorStop(.4, 'rgba(255,225,190,.14)'); q.addColorStop(1, 'rgba(255,220,180,0)'); c.fillStyle = q; c.fillRect(0, 0, 128, 128); }
+
+const above = (D, tilt, z, cy) => ({ y: D * Math.sin(tilt), z: z - D * Math.cos(tilt), tilt, cy });   // looking down from D metres away
+const farOut = () => Math.max(320 * F / W, 205 * F / (H * .56));       // room under the heart for the apology
+const closeIn = () => Math.max(246 * F / W, 218 * F / (H * .93));      // the heart fills the screen
+function moveCamera(e) {               // e 0 = behind the bowler, 1 = high over the ground
+  const to = above(farOut(), 1.1, -8), y = Math.exp(mix(Math.log(EYE.y), Math.log(to.y), e));
+  cam = { y, z: mix(EYE.z, to.z, (y - EYE.y) / (to.y - EYE.y)), tilt: 1.1 * smooth(e * 1.05) };
+}
+function zoomCamera(k) { cam = above(mix(farOut(), closeIn(), k), mix(1.1, 1.36, k), -8, mix(HZ, H * .5, k)); }
+function writeLove(t) {
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  const font = px => `700 ${px}px "Saira Condensed","Arial Narrow",sans-serif`, m = S(0, 0, 8);
+  g.font = font(100); const size = Math.min(22, 138 / (g.measureText(LOVE[0]).width / 100)) * m;   // widest line fits the field
+  g.font = font(size); g.fillStyle = '#fff';
+  LOVE.forEach((line, i) => {
+    const a = still ? 1 : smooth((t - ZOOM * .7 - i * .9) / .9), [x, y] = P(0, 0, 12);
+    g.globalAlpha = a; g.fillText(line, x, y + (i - .75) * size * 1.12 + (1 - a) * size * .2);
+  });
+  g.globalAlpha = 1;
+}
+
+function drawStadium(e, t, love = 0) {
+  const red = smooth(e * 1.6), tall = mix(3, 13, smooth(e * 1.5)), low = mix(1, 2, e);
+  const sky = g.createLinearGradient(0, 0, 0, HZ); sky.addColorStop(0, '#16324a'); sky.addColorStop(.5, '#3f6274'); sky.addColorStop(1, '#e58a5e');
+  g.fillStyle = sky; g.fillRect(0, 0, W, H);
+  const far = (z1, z2, w, col) => { const q = P3([[-w, 0, z1], [-w, 0, z2], [w, 0, z2], [w, 0, z1]]); if (q.length) poly(g, q, col); };
+  far(-3000, 9000, 9000, blend([44, 106, 59], [15, 31, 44], smooth(e * 2.5)));
+  g.fillStyle = '#ffcf8f';
+  if (e > .3) for (const [x, z, k] of city) { const v = view(x, 0, z); if (v[2] < 1) continue; const [a, b] = flat(v), r = .8 + k * 1.2; g.globalAlpha = (.2 + k * .5) * smooth((e - .3) * 3); g.fillRect(a, b, r, r); }
+  g.globalAlpha = 1;
+
+  // Field with mown stripes
+  const edge = P3(heart.map(p => ring(p, 1, 0)));
+  g.save(); g.beginPath(); edge.forEach(p => g.lineTo(...p)); g.closePath(); g.fillStyle = blend([63, 130, 70], [38, 98, 52], love); g.fill(); g.clip();
+  for (let z = -100; z < 100; z += 16) far(z, z + 8, 120, 'rgba(255,255,210,.09)');
+  g.restore();
+  const rope = P3(heart.map(p => ring(p, .95, 0)));
+  g.strokeStyle = 'rgba(255,250,240,.85)'; g.lineWidth = Math.max(1, H * .002); g.beginPath(); rope.forEach(p => g.lineTo(...p)); g.closePath(); g.stroke();
+  g.globalAlpha = 1 - love;                          // the pitch gives way to the message
+  far(EYE.z + 4, 24, 1.5, '#d3b479');
+  far(LINE - .035, LINE + .035, 1.45, '#fffaf0'); far(4.72, 4.78, 1.45, '#fffaf0'); far(5.97, 6.03, 1.32, '#fffaf0'); far(19, 19.06, 1.45, '#fffaf0'); g.globalAlpha = 1;
+
+  // Stands, farthest first
+  heart.map((p, i) => [p, heart[(i + 1) % SEG], i, view(...ring(p, 1.1, 0))[2]]).sort((a, b) => b[3] - a[3]).forEach(([a, b, i]) => {
+    const wall = P3([ring(a, 1.24, 0), ring(b, 1.24, 0), ring(b, 1.24, tall), ring(a, 1.24, tall)]);
+    if (wall.length) poly(g, wall, blend([21, 37, 50], [112, 20, 24], red));
+    const seat = P3([ring(a, 1, low), ring(b, 1, low), ring(b, 1.24, tall), ring(a, 1.24, tall)]), aisle = i % 6 === 0;
+    if (seat.length) { const c = blend([36, 56, 74], aisle ? [160, 34, 32] : [214, 48, 44], red); poly(g, seat, c); g.strokeStyle = c; g.lineWidth = .7; g.stroke(); }
+  });
+  for (const [p, row, k] of fans) {
+    const v = view(...ring(p, 1 + .24 * row, mix(low, tall, row) + .6)); if (v[2] < 1) continue;
+    const [x, y] = flat(v); if (x < 0 || x > W || y < 0 || y > H) continue;
+    const r = clamp(F / v[2] * .55, 1, 5), tw = still ? .6 : .5 + .5 * Math.sin(t * (1 + k * 3) + k * 60);
+    g.globalAlpha = .3 + .6 * tw * k; g.fillStyle = k > .55 ? '#fff3dc' : '#ffb3a3'; g.fillRect(x, y, r, r);
+  }
+  g.globalAlpha = 1;
+
+  // Floodlights around the ring
+  for (const i of [12, 30, 48, 72, 90, 108]) {
+    const a = view(...ring(heart[i], 1.27, 0)), b = view(...ring(heart[i], 1.27, 34)); if (a[2] < 2 || b[2] < 2) continue;
+    const p = flat(a), q = flat(b), r = clamp(F / b[2] * 30, H * .05, H * .22) * smooth(e * 5);
+    g.strokeStyle = '#0a1720'; g.lineWidth = Math.max(1, F / b[2] * .8); g.beginPath(); g.moveTo(...p); g.lineTo(...q); g.stroke();
+    g.drawImage(glow, q[0] - r, q[1] - r, r * 2, r * 2);
+  }
+  // Quiet dark ground for the closing words
+  const k = smooth((e - .85) * 6.6) * (1 - love), q = g.createLinearGradient(0, H * .5, 0, H * .68);
+  q.addColorStop(0, 'rgba(15,31,44,0)'); q.addColorStop(1, `rgba(15,31,44,${k * .95})`); g.fillStyle = q; g.fillRect(0, H * .5, W, H * .5);
+}
+
+// ---------- The story. phase: wait > bowl > message > ready > bowl ... > rise ----------
+let run = 1.4, tapFrom = 0;          // length of this run-up, and where the tapping had got to
+let phase = 'wait', ball = 0, since = 0, dust = [], lastTap = -1, bounced = false;
+const clock = () => performance.now() / 1000;
+const puff = (x, z, t, n) => { for (let i = 0; i < n; i++) dust.push({ x, z, t, vx: (Math.random() - .5) * .9, vy: .15 + Math.random() * .45 }); };
+const BOWLED = BOWL * 1.24;        // when ball two reaches the stumps
+const LENGTH = [BOWL + FLY + .15, BOWLED + 1.9, 2.7]; // how long each ball plays before its message
+
+function enter(p) {
+  if (p === 'bowl') {                 // stretch the run-up so the bat is down when the ball is let go
+    tapFrom = clock() - since; run = 1.25;
+    while (((tapFrom + run) / TAP) % 1 < .68 || ((tapFrom + run) / TAP) % 1 > .9) run += .02;
+  }
+  phase = p; since = clock();
+  if (p === 'ready') { dust = []; lastTap = -1; bounced = false; }
+  const m = STORY[ball], say = p === 'message';
+  msg.className = say ? 'on' + (m.dark ? ' dark' : '') : '';
+  if (say) msg.firstChild.textContent = m.text;
+  go.className = say && m.dark ? 'dark' : '';
+  hint.textContent = say ? m.hint : 'Tap to bowl';
+  hint.style.opacity = say || p === 'wait' ? 1 : 0;
+  if (p === 'end') { go.className = 'dark'; hint.textContent = 'Tap for one last thing'; hint.style.opacity = 1; }
+  end.className = p === 'end' ? 'on' : '';
+  go.hidden = p === 'love'; $('again').hidden = p !== 'love';
+  $('loveText').textContent = p === 'love' ? LOVE.join(' ') : '';
+}
+go.addEventListener('click', () => {
+  const age = clock() - since;
+  if (phase === 'wait') enter(still ? 'message' : 'bowl');
+  else if (phase === 'end' && (still || age > .7)) enter('love');
+  else if (phase === 'message' && (still || age > .7)) {        // the pause stops a double tap skipping a message
+    if (ball === 2) return enter(still ? 'end' : 'rise');
+    ball++; enter(still ? 'message' : 'ready');
+  }
+});
+$('again').addEventListener('click', () => { ball = 0; dust = []; lastTap = -1; bounced = false; enter('wait'); go.focus({ preventScroll: true }); });
+
+// Idle: lift slowly, drop fast, rest
+function tapPose(t) {
+  const u = (t % TAP) / TAP;
+  const up = u < .45 ? smooth(u / .45) : u < .6 ? 1 - ((u - .45) / .15) ** 2 : 0;
+  return { lift: up * .1, pitch: -up * .22, roll: -.1, fwd: 0 };
+}
+// s = seconds since release. The bat is swung so it is upright exactly at BOWL.
+function swingPose(s) {
+  const back = smooth(s / (BOWL * .6)), down = clamp((s - BOWL * .76) / (BOWL * .24)) ** 2, after = 1 - (1 - clamp((s - BOWL) / .45)) ** 3;
+  return { lift: mix(mix(0, .28, back), .02, down) + after * .35, pitch: mix(mix(0, -2, back), .08, down) + after * 2.1,
+           roll: mix(mix(-.1, -.3, back), -.12, down) - after * .35, fwd: down * .06 + after * .2 };
+}
+// Ball position on its way down the pitch
+function flight(s, t) {
+  if (ball === 2) { const u = s / BOWL; return [mix(REL.x, .02, u), mix(REL.y, .5, u * u * .6 + u * .4), mix(REL.z, HIT.z, u)]; }  // full toss
+  const aim = ball ? { x: 0, y: .42, z: 6 } : HIT, u = s / (ball ? BOWLED : BOWL), z = mix(REL.z, aim.z, u), x = mix(REL.x, aim.x, u);
+  if (z < BOUNCE_Z) { const v = (z - REL.z) / (BOUNCE_Z - REL.z); return [x, mix(REL.y, BALL, v * v * .6 + v * .4), z]; }
+  if (!bounced) { bounced = true; puff(x, BOUNCE_Z, t, 12); }
+  return [x, mix(BALL, aim.y, 1 - clamp((aim.z - z) / (aim.z - BOUNCE_Z)) ** 1.6), z];
+}
+function pitchBall([x, y, z], spin) {
+  const k = S(x, y, z), r = BALL * k, a = P(x, 0, z), b = P(x, y, z);
+  g.fillStyle = 'rgba(60,35,10,.35)'; g.beginPath(); g.ellipse(a[0] + r * .6, a[1], r * 1.1, r * .3, 0, 0, 7); g.fill();
+  drawBall(b[0], b[1], r, spin, 0);
+}
+
+function draw(now) {
+  const t = now - since;
+  // How far into the current ball are we? -1 = not bowled yet
+  let raw = phase === 'bowl' ? t - run : phase === 'message' || phase === 'rise' || phase === 'end' || phase === 'love' ? LENGTH[ball] : -9, s = raw;
+  if (ball === 2 && raw > BOWL * .5) { const K = BOWL * .24; s = BOWL * .5 + K * (1 - Math.exp(-(raw - BOWL * .5) / K)); }  // no ball: time slows to a stop
+  const love = phase === 'love' ? (still ? 1 : smooth(t / ZOOM)) : 0;
+  const rising = phase === 'rise' || phase === 'end' || phase === 'love';
+  const e = phase === 'end' || phase === 'love' ? 1 : rising ? smooth((t - .5) / RISE) : 0;
+  const f = ball === 0 && s >= 0 ? (s - BOWL) / FLY : -1, q = ball === 1 && s > BOWLED ? (s - BOWLED) * .7 : -1;
+  if (phase === 'love') zoomCamera(love); else if (rising) moveCamera(e); else cam = EYE;
+
+  g.fillStyle = '#16324a'; g.fillRect(0, 0, W, H);
+  g.save();
+  const hit = f > 0 ? f / .35 : q > 0 ? q / .25 : 1;
+  if (hit < 1) { const k = (1 - hit) * H * .008; g.translate(Math.sin(s * 95) * k, Math.cos(s * 120) * k); }   // impact shake
+  if (rising) drawStadium(e, still ? 0 : now, love);
+  if (phase === 'love') writeLove(t);
+  if (!rising || t < .5 && phase === 'rise') {
+    g.globalAlpha = rising ? 1 - t / .5 : 1; g.drawImage(bg, 0, 0, W, H);
+    const word = f > 0 ? 'SIX' : q > 0 ? 'OUT' : ball === 2 && raw > 1.1 ? 'NO BALL' : '';
+    drawBoard(word, f > 0 ? s - BOWL : q > 0 ? q : raw - 1.1); g.globalAlpha = 1;
+  }
+  if (cam.y < 90) {
+    g.globalAlpha = clamp((90 - cam.y) / 40);
+    drawUmpire(ball === 2 ? smooth((raw - .9) / .45) : 0);
+    drawStumps(q);
+    const path = s < 0 || f > 0 ? null : q > 0
+      ? [q * .55, Math.max(BALL, .42 + .5 * q - 3 * q * q), 6 - q * .5] : flight(s, now);
+    if (path && path[2] > BAT_Z) pitchBall(path, s * 14);
+    if (s < 0) {
+      const tap = phase === 'bowl' ? t + tapFrom : t, n = Math.floor(tap / TAP - .6);
+      if (!still && n !== lastTap) { if (n >= 0) puff(-.2, BAT_Z, now, 6); lastTap = n; }
+      drawBatter(tapPose(still ? 0 : tap), 0);
+    } else drawBatter(swingPose(s), smooth((s - BOWL * .5) / (BOWL * .4)));
+    dust = dust.filter(d => now - d.t < .5);
+    for (const d of dust) {
+      const a = now - d.t, [x, y] = P(d.x + d.vx * a, Math.max(0, d.vy * a - a * a), d.z);
+      g.fillStyle = `rgba(236,214,166,${.6 * (1 - a / .5)})`; g.beginPath(); g.arc(x, y, S(d.x, 0, d.z) * (.008 + a * .03), 0, 7); g.fill();
+    }
+    if (path && path[2] <= BAT_Z) pitchBall(path, s * 14);
+    const man = bowlerPose(still ? 0 : now, s, run, s > -9, ball === 1 && q > 0 ? q : 0, ball === 2);
+    drawBowler(man);
+    if (s < 0) { const [x, y] = P(...man.handR), k = S(...man.handR); drawBall(x + k * .01, y - k * .035, BALL * k, .4, 0); }   // still in his hand
+    g.globalAlpha = 1;
+  }
+  g.restore();
+
+  // The six: straight at the camera. Size is 1 / distance, so it rushes up at the end.
+  if (f > 0) {
+    const full = Math.hypot(W, H) * .56, near = BALL * F / full, u = clamp(f);
+    const z = mix(HIT.z - EYE.z, near, 1 - (1 - u) ** 1.5), r = BALL * F / z, [hx, hy] = P(HIT.x, HIT.y, HIT.z), c = smooth(u * 1.05);
+    drawBall(mix(hx, W / 2, c), mix(hy, H / 2, c) - Math.sin(u * Math.PI) * H * .06, r, s * 9, smooth((r / full - .3) / .6));
+  }
+
+  // Colour laid over the scene behind each message
+  const veil = (c, a) => { if (a > 0) { g.fillStyle = `rgba(${c},${clamp(a)})`; g.fillRect(0, 0, W, H); } };
+  const white = '255,255,255', dusk = '15,31,44', gone = 1 - t / .6;
+  if (phase === 'ready') veil(ball === 1 ? white : dusk, gone);
+  else if (ball === 0 && f >= 1) veil(white, 1);
+  else if (ball === 1 && s >= 0) veil(dusk, phase === 'message' ? 1 : (raw - LENGTH[1] + .6) / .6);
+  else if (phase === 'message') veil(dusk, still ? .8 : Math.min(.8, t * 2.4));
+  else if (phase === 'rise') veil(dusk, .8 * gone);
+
+  if (phase === 'ready' && t > WAIT) enter('bowl');
+  else if (phase === 'bowl' && t - run > LENGTH[ball]) enter('message');
+  else if (phase === 'rise' && t > RISE + .3) enter('end');
+}
+
+function loop() { draw(clock()); requestAnimationFrame(loop); }
+function fit() {
+  const narrow = innerWidth / innerHeight < .8;          // on phones, stand further back so both players fit
+  EYE.z = narrow ? -8 : -6; BX = narrow ? -.5 : -.62;
+  resize();
+  const h = bowlerPose(0, 0, 1.4, true, 0, false).handR; REL = { x: h[0], y: h[1], z: h[2] };   // the ball leaves from his hand
+}
+addEventListener('resize', fit);
+fit(); enter('wait'); loop();
+}
+</script>
+</body>
+</html>
